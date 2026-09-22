@@ -7,6 +7,7 @@ import {
   getDefaultWinnerTimeline,
   getModelSummaries,
   getRepairableRawRuns,
+  getTimelineResultsForRuns,
   pruneStoredRunData,
   storeModelResults,
 } from "../src/lib/db";
@@ -135,6 +136,184 @@ describe("model result storage", () => {
 });
 
 describe("cached history reads", () => {
+  it("does not repersist stale summary aggregates after a snapshot replacement", async () => {
+    const { advance } = installReadCache();
+    await insertRun(db, 1, "success");
+    await db
+      .prepare("UPDATE fetch_runs SET default_winner_model_key = 'original' WHERE id = 1")
+      .run();
+    await insertRow(db, 1, model({ modelKey: "original" }));
+    expect((await getModelSummaries(env)).map((row) => row.model_key)).toEqual(["original"]);
+
+    await storeModelResults(env, 1, [model({ modelKey: "replacement" })]);
+    advance(301);
+    expect((await getModelSummaries(env)).map((row) => row.model_key)).toEqual(["replacement"]);
+  });
+
+  it.each([900, 2000])(
+    "backfills %i-run histories within the free-plan query and bind limits",
+    async (runCount) => {
+      await db
+        .prepare(
+          `WITH RECURSIVE n(id) AS (
+      SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < ${runCount}
+    ) INSERT INTO fetch_runs
+      (id, source_url, status, started_at, completed_at, parser_version, default_winner_model_key)
+      SELECT id, 'test', 'success', '2026-01-01', '2026-01-01', 'test', 'model' FROM n`,
+        )
+        .run();
+      await db
+        .prepare(
+          `INSERT INTO model_results
+      (run_id, model_key, name, cost_per_task, intelligence, raw_result_json)
+      SELECT id, 'model', 'Model', 1, 50, '{}' FROM fetch_runs`,
+        )
+        .run();
+      let queries = 0;
+      const trackingEnv = {
+        DB: {
+          prepare(query: string) {
+            queries++;
+            return {
+              bind(...values: unknown[]) {
+                expect(values.length).toBeLessThanOrEqual(100);
+                return db.prepare(query).bind(...values);
+              },
+            };
+          },
+        },
+      } as Bindings;
+
+      expect(await getModelSummaries(trackingEnv)).toEqual([
+        { model_key: "model", name: "Model", samples: runCount, latest_at: "2026-01-01" },
+      ]);
+      expect(queries).toBeLessThanOrEqual(50);
+      expect(
+        await db.prepare("SELECT COUNT(*) AS count FROM model_summary_snapshots").first("count"),
+      ).toBeGreaterThan(0);
+
+      queries = 0;
+      const winners = await getWinnerTimeline(
+        trackingEnv,
+        { ...DEFAULT_SCORE_OPTIONS, calc: "div" },
+        runCount,
+      );
+      expect(winners).toHaveLength(runCount);
+      expect(queries).toBeLessThanOrEqual(50);
+    },
+  );
+
+  it("serves history if persistence fails and refreshes replaced snapshots", async () => {
+    await insertRun(db, 1, "success");
+    await insertRun(db, 2, "error");
+    await insertRow(db, 1, model({ modelKey: "original", totalCost: 2, costPerTask: 0.5 }));
+    await insertRow(db, 2, model({ modelKey: "failed" }));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const limitedEnv = {
+      DB: {
+        prepare(query: string) {
+          if (query.includes("INSERT INTO score_snapshots")) {
+            return {
+              bind: () => ({
+                run: async () => {
+                  throw new Error("write quota");
+                },
+              }),
+            };
+          }
+          return db.prepare(query);
+        },
+      },
+    } as Bindings;
+    try {
+      const first = await getTimelineResultsForRuns(limitedEnv, [1, 2, 999]);
+      expect(first).toHaveLength(1);
+      expect(first[0]).toMatchObject({ modelKey: "original", totalCost: 2, costPerTask: 0.5 });
+      expect(await getTimelineResultsForRuns(env, [1, 2, 999])).toEqual(first);
+      expect(await getTimelineResultsForRuns(env, [1, 2, 999])).toEqual(first);
+
+      await storeModelResults(env, 1, [model({ modelKey: "replacement" })]);
+      const replaced = await getTimelineResultsForRuns(env, [1]);
+      expect(replaced.map((row) => row.modelKey)).toEqual(["replacement"]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("keeps cold winner and summary reads proportional to runs, not model rows", async () => {
+    await db
+      .prepare(
+        `WITH RECURSIVE n(id) AS (
+      SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 50
+    ) INSERT INTO fetch_runs
+      (id, source_url, status, started_at, completed_at, parser_version, default_winner_model_key)
+      SELECT id, 'test', 'success', '2026-01-01', '2026-01-01', 'test', 'model-100' FROM n`,
+      )
+      .run();
+    await db
+      .prepare(
+        `WITH RECURSIVE n(id) AS (
+      SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < 100
+    ) INSERT INTO model_results
+      (run_id, model_key, name, cost_per_task, intelligence, raw_result_json)
+      SELECT fr.id, 'model-' || n.id, 'Model ' || n.id, 1, n.id, '{}'
+      FROM fetch_runs fr CROSS JOIN n`,
+      )
+      .run();
+
+    let rowsRead = 0;
+    let rowsWritten = 0;
+    const trackingEnv = {
+      DB: {
+        prepare(query: string) {
+          return {
+            bind(...values: unknown[]) {
+              const bound = db.prepare(query).bind(...values);
+              return {
+                async all() {
+                  const result = await bound.all();
+                  rowsRead += result.meta.rows_read;
+                  rowsWritten += result.meta.rows_written;
+                  return result;
+                },
+                async run() {
+                  const result = await bound.run();
+                  rowsRead += result.meta.rows_read;
+                  rowsWritten += result.meta.rows_written;
+                  return result;
+                },
+              };
+            },
+          };
+        },
+      },
+    } as Bindings;
+    const options = { ...DEFAULT_SCORE_OPTIONS, calc: "div" as const };
+    const first = await getWinnerTimeline(trackingEnv, options, 50);
+    expect(first).toHaveLength(50);
+    expect(first.every((row) => row.modelKey === "model-100")).toBe(true);
+
+    // No Workers Cache API: this also represents a different data center or eviction.
+    rowsRead = 0;
+    rowsWritten = 0;
+    expect(await getWinnerTimeline(trackingEnv, options, 50)).toEqual(first);
+    expect(rowsRead).toBeLessThan(200);
+    expect(rowsWritten).toBe(0);
+
+    const summaries = await getModelSummaries(trackingEnv);
+    rowsRead = 0;
+    expect(await getModelSummaries(trackingEnv)).toEqual(summaries);
+    expect(summaries).toHaveLength(100);
+    expect(summaries.every((row) => row.samples === 50)).toBe(true);
+    expect(rowsRead).toBeLessThan(200);
+
+    // Persistent snapshots must honor retention even without the edge cache.
+    await db.prepare("DELETE FROM fetch_runs WHERE id = 1").run();
+    const retained = await getTimelineResultsForRuns(trackingEnv, [1, 2]);
+    expect(retained).toHaveLength(100);
+    expect(retained.every((row) => row.runId === 2)).toBe(true);
+  });
+
   it("shares snapshots across scoring options and only reloads changed boundary batches", async () => {
     const { advance } = installReadCache();
     const statements = Array.from({ length: 105 }, (_, index) => {
@@ -163,7 +342,7 @@ describe("cached history reads", () => {
     const trackingEnv = {
       DB: {
         prepare(query: string) {
-          queries.push(query);
+          if (query.trimStart().startsWith("SELECT")) queries.push(query);
           return db.prepare(query);
         },
       },
@@ -174,7 +353,7 @@ describe("cached history reads", () => {
     const value = await getWinnerTimeline(trackingEnv, valueOptions, 100);
     expect(value).toHaveLength(100);
     expect(value.every((row) => row.modelKey === "budget")).toBe(true);
-    expect(queries).toHaveLength(4); // run list + three stable id buckets
+    expect(queries).toHaveLength(4); // run list + three stable snapshot buckets
 
     const quality = await getWinnerTimeline(trackingEnv, qualityOptions, 100);
     expect(quality).toHaveLength(100);
@@ -206,10 +385,10 @@ describe("cached history reads", () => {
     const summaries = await getModelSummaries(trackingEnv);
     expect(summaries.find((row) => row.model_key === "quality")?.samples).toBe(104);
     expect(await getModelSummaries(trackingEnv)).toEqual(summaries);
-    expect(queries).toHaveLength(4); // run list + three summary buckets, then cache hit
+    expect(queries).toHaveLength(5); // run list + persisted summaries + three new buckets
     advance(3600);
     await getModelSummaries(trackingEnv);
-    expect(queries).toHaveLength(5); // only run list; no hourly full-history scan
+    expect(queries).toHaveLength(7); // only run list + persisted summaries; no full-history scan
   });
 });
 
@@ -339,6 +518,7 @@ async function applyMigrations(database: D1Database): Promise<void> {
     "../drizzle/0001_grey_jack_flag.sql",
     "../drizzle/0002_nifty_invisible_woman.sql",
     "../drizzle/0003_tan_toxin.sql",
+    "../drizzle/0004_durable_history_snapshots.sql",
   ]) {
     const sql = await readText(new URL(path, import.meta.url));
     for (const statement of sql.split("--> statement-breakpoint")) {

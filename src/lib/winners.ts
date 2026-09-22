@@ -27,8 +27,12 @@ export async function getWinnerTimeline(
   const runs = await getSuccessfulTimelineRuns(env, runLimit);
   const winners: Array<ScoredRow<TimelineResult>> = [];
 
-  for (const runIds of batchRunIds(runs.map((run) => run.id))) {
-    const results = await getTimelineResultsForRuns(env, runIds);
+  const buckets = batchRunIds(runs.map((run) => run.id));
+  // Reserve reads first so even a cold 2,000-run API request fits the free
+  // plan's 50-query limit. Later requests can persist remaining snapshots.
+  const writeBudget = { remaining: Math.max(0, 45 - buckets.length) };
+  for (const runIds of buckets) {
+    const results = await getTimelineResultsForRuns(env, runIds, writeBudget);
     winners.push(...winnerPerRun(results, options));
   }
 

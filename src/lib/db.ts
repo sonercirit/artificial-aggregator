@@ -8,6 +8,7 @@ import type { ParsedModelResult } from "./aa";
 import { isScoreable, PARSER_VERSION } from "./aa";
 import type { Bindings } from "../types";
 import { cachedRead } from "./cache";
+import { gunzipBase64ChunksToString, gzipStringToBase64Chunks } from "./storage";
 
 export type FetchRunStatus = "running" | "success" | "error" | "skipped";
 
@@ -372,6 +373,10 @@ export async function storeModelResults(
     throw new Error("Artificial Analysis payload contained no scoreable model results");
   }
 
+  await env.DB.prepare("DELETE FROM score_snapshots WHERE run_id = ?").bind(runId).run();
+  await env.DB.prepare("DELETE FROM model_summary_snapshots WHERE bucket_id = ?")
+    .bind(Math.floor(runId / 50))
+    .run();
   await env.DB.prepare("DELETE FROM model_results WHERE run_id = ?").bind(runId).run();
 
   const statements = storedResults.map((result) =>
@@ -692,24 +697,59 @@ export async function getResultsForRun(env: Bindings, runId: number): Promise<Pa
 }
 
 export async function getModelSummaries(env: Bindings): Promise<ModelSummary[]> {
-  return cachedRead(["model-summaries"], 5 * 60, async () => {
-    // Aggregate immutable batches, not the entire model history every time the
-    // list refreshes. Only the newest/retention boundary batches normally change.
+  return cachedRead(["model-summaries-v2"], 5 * 60, async () => {
     const runs = await getSuccessfulTimelineRuns(env, 2_147_483_647);
+    // Load all compact bucket aggregates in one query. First-time backfill then
+    // needs at most two queries per bucket, below the free per-request limit.
+    const { results: stored = [] } = await env.DB.prepare(
+      "SELECT bucket_id, run_ids, data FROM model_summary_snapshots",
+    )
+      .bind()
+      .all<{ bucket_id: number; run_ids: string; data: string }>();
+    const snapshots = new Map(stored.map((row) => [row.bucket_id, row]));
     const models = new Map<string, ModelSummary>();
-    for (const ids of batchRunIds(runs.map((run) => run.id))) {
-      const summaries = await readRows<ModelSummary>(
-        env,
-        `SELECT mr.model_key, mr.name, COUNT(*) AS samples, MAX(fr.completed_at) AS latest_at
-         FROM model_results mr
-         JOIN fetch_runs fr ON fr.id = mr.run_id
-         WHERE mr.run_id IN (${ids.map(() => "?").join(", ")})
-           AND fr.status = 'success'
-           AND ${SCOREABLE_SQL}
-         GROUP BY mr.model_key`,
-        ids,
-        24 * 60 * 60,
-      );
+    const buckets = batchRunIds(runs.map((run) => run.id));
+    let writesRemaining = Math.max(0, 45 - buckets.length);
+    for (const ids of buckets) {
+      const bucketId = Math.floor(ids[0] / 50);
+      const runIds = JSON.stringify(ids);
+      const snapshot = snapshots.get(bucketId);
+      let summaries: ModelSummary[];
+      if (snapshot?.run_ids === runIds) {
+        summaries = JSON.parse(snapshot.data);
+      } else {
+        // Aggregate in SQL: expanding every scoring snapshot here would move
+        // the entire history into the Worker's limited CPU/memory budget.
+        const { results = [] } = await env.DB.prepare(
+          `SELECT mr.model_key, mr.name, COUNT(*) AS samples, MAX(fr.completed_at) AS latest_at
+           FROM model_results mr
+           JOIN fetch_runs fr ON fr.id = mr.run_id
+           WHERE mr.run_id IN (${ids.map(() => "?").join(", ")})
+             AND fr.status = 'success'
+             AND ${SCOREABLE_SQL}
+           GROUP BY mr.model_key`,
+        )
+          .bind(...ids)
+          .all<ModelSummary>();
+        summaries = results;
+        try {
+          if (writesRemaining > 0) {
+            writesRemaining--;
+            await env.DB.prepare(
+              `INSERT INTO model_summary_snapshots (bucket_id, run_ids, last_run_id, data)
+             SELECT ?, ?, id, ? FROM fetch_runs WHERE id = ?
+             ON CONFLICT(bucket_id) DO UPDATE SET
+               run_ids = excluded.run_ids,
+               last_run_id = excluded.last_run_id,
+               data = excluded.data`,
+            )
+              .bind(bucketId, runIds, JSON.stringify(summaries), ids[ids.length - 1])
+              .run();
+          }
+        } catch (error) {
+          console.warn("Could not persist model summaries", error);
+        }
+      }
       for (const summary of summaries) {
         const previous = models.get(summary.model_key);
         if (!previous) {
@@ -818,43 +858,101 @@ export async function getDefaultWinnerTimeline(
 export async function getTimelineResultsForRuns(
   env: Bindings,
   runIds: number[],
+  writeBudget = { remaining: 1 },
 ): Promise<TimelineResult[]> {
   const ids = [...new Set(runIds)]
     .filter((id) => Number.isInteger(id) && id > 0)
     .sort((a, b) => a - b);
   if (ids.length === 0) return [];
 
-  const placeholders = ids.map(() => "?").join(", ");
-  const results = await readRows<ScoreModelResultRow & TimelineColumns>(
-    env,
-    `SELECT
-        mr.run_id,
-        mr.model_key,
-        mr.name,
-        mr.creator_name,
-        mr.release_date,
-        mr.total_cost,
-        mr.cost_per_task,
-        mr.time_per_task,
-        mr.intelligence,
-        mr.agentic,
-        mr.mmmu,
-        fr.id AS timeline_run_id,
-        fr.started_at AS timeline_started_at,
-        fr.completed_at AS timeline_completed_at
-     FROM model_results mr
-     JOIN fetch_runs fr ON fr.id = mr.run_id
-     WHERE mr.run_id IN (${placeholders})
-       AND fr.status = 'success'
-       AND ${SCOREABLE_SQL}
-     ORDER BY fr.completed_at ASC, fr.id ASC, LOWER(mr.name) ASC`,
-    ids,
-    // Callers supply successful runs only. Their scoring columns are immutable;
-    // retention is respected by the fresh successful-run list at the call site.
-    24 * 60 * 60,
-  );
+  return cachedRead(["score-snapshots-v1", ids], 24 * 60 * 60, async () => {
+    // On a miss, aggregate only that run's scoring columns. CASE avoids touching
+    // model_results at all when the durable snapshot exists, even in a cold PoP.
+    const { results: snapshots = [] } = await env.DB.prepare(
+      `SELECT fr.id AS timeline_run_id,
+              fr.started_at AS timeline_started_at,
+              fr.completed_at AS timeline_completed_at,
+              ss.data,
+              CASE WHEN ss.run_id IS NULL THEN (
+                SELECT json_group_array(json_object(
+                  'run_id', mr.run_id,
+                  'model_key', mr.model_key,
+                  'name', mr.name,
+                  'creator_name', mr.creator_name,
+                  'release_date', mr.release_date,
+                  'total_cost', mr.total_cost,
+                  'cost_per_task', mr.cost_per_task,
+                  'time_per_task', mr.time_per_task,
+                  'intelligence', mr.intelligence,
+                  'agentic', mr.agentic,
+                  'mmmu', mr.mmmu
+                ))
+                FROM model_results mr
+                WHERE mr.run_id = fr.id AND ${SCOREABLE_SQL}
+              ) END AS models_json
+       FROM fetch_runs fr
+       LEFT JOIN score_snapshots ss ON ss.run_id = fr.id
+       WHERE fr.id IN (${ids.map(() => "?").join(", ")})
+         AND fr.status = 'success'`,
+    )
+      .bind(...ids)
+      .all<{ data: string | null; models_json: string | null } & TimelineColumns>();
 
-  return results.map(rowToScoreTimelineResult);
+    const rows: Array<ScoreModelResultRow & TimelineColumns> = [];
+    const bindings: (number | string)[] = [];
+    for (const snapshot of snapshots) {
+      const json =
+        snapshot.data === null
+          ? snapshot.models_json!
+          : await gunzipBase64ChunksToString([snapshot.data]);
+      const models: ScoreModelResultRow[] = JSON.parse(json);
+      for (const model of models) {
+        rows.push({
+          ...model,
+          timeline_run_id: snapshot.timeline_run_id,
+          timeline_started_at: snapshot.timeline_started_at,
+          timeline_completed_at: snapshot.timeline_completed_at,
+        });
+      }
+      if (snapshot.data === null && writeBudget.remaining > 0) {
+        const { chunks } = await gzipStringToBase64Chunks(json);
+        bindings.push(snapshot.timeline_run_id, chunks.join(""));
+      }
+    }
+
+    if (bindings.length > 0 && writeBudget.remaining > 0) {
+      writeBudget.remaining--;
+      // Backfill legacy/new runs on first access. One statement for the bucket
+      // (at most 100 binds) keeps even a cold 900-run history below 50 queries.
+      // SELECT also tolerates retention deleting a run between read and write.
+      try {
+        await env.DB.prepare(
+          `WITH snapshots(run_id, data) AS (
+             VALUES ${Array.from({ length: bindings.length / 2 }, () => "(?, ?)").join(", ")}
+           )
+           INSERT INTO score_snapshots (run_id, data)
+           SELECT fr.id, ss.data FROM snapshots ss
+           JOIN fetch_runs fr ON fr.id = ss.run_id
+           WHERE fr.status = 'success'
+           ON CONFLICT(run_id) DO NOTHING`,
+        )
+          .bind(...bindings)
+          .run();
+      } catch (error) {
+        // A size/write limit must not fail an otherwise successful page read.
+        console.warn("Could not persist scoring snapshots", error);
+      }
+    }
+
+    return rows
+      .sort(
+        (a, b) =>
+          (a.timeline_completed_at ?? "").localeCompare(b.timeline_completed_at ?? "") ||
+          a.timeline_run_id - b.timeline_run_id ||
+          a.name.toLowerCase().localeCompare(b.name.toLowerCase()),
+      )
+      .map(rowToScoreTimelineResult);
+  });
 }
 
 // ---------------------------------------------------------------------------

@@ -57,6 +57,24 @@ export const rawHtmlChunks = sqliteTable(
   }),
 );
 
+/** Durable scoring projections: one compressed row per immutable successful run. */
+export const scoreSnapshots = sqliteTable("score_snapshots", {
+  runId: integer("run_id")
+    .primaryKey()
+    .references(() => fetchRuns.id, { onDelete: "cascade" }),
+  data: text("data").notNull(),
+});
+
+/** One aggregate per stable ID bucket; retention removes it with its newest run. */
+export const modelSummarySnapshots = sqliteTable("model_summary_snapshots", {
+  bucketId: integer("bucket_id").primaryKey(),
+  runIds: text("run_ids").notNull(),
+  lastRunId: integer("last_run_id")
+    .notNull()
+    .references(() => fetchRuns.id, { onDelete: "cascade" }),
+  data: text("data").notNull(),
+});
+
 export const modelResults = sqliteTable(
   "model_results",
   {
