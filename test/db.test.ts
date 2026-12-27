@@ -4,10 +4,16 @@ import { Miniflare } from "miniflare";
 import type { ParsedModelResult } from "../src/lib/aa";
 import {
   completeFetchRun,
+  createFetchRun,
+  failFetchRun,
   getDefaultWinnerTimeline,
   getModelSummaries,
   getRepairableRawRuns,
+  getResultsForRun,
+  getRuns,
+  getTimelineForModel,
   getTimelineResultsForRuns,
+  markStaleRunningRuns,
   pruneStoredRunData,
   storeModelResults,
 } from "../src/lib/db";
@@ -97,8 +103,7 @@ describe("model result storage", () => {
       10,
     );
     expect(winners.map((row) => row.modelKey)).toEqual(["quality"]);
-    expect(queries).toHaveLength(1);
-    expect(queries[0]).toContain("mr.model_key = fr.default_winner_model_key");
+    expect(queries).toHaveLength(1); // the persisted winner list, no model snapshots
   });
 
   it("removes earlier batches when a later model batch fails", async () => {
@@ -353,12 +358,12 @@ describe("cached history reads", () => {
     const value = await getWinnerTimeline(trackingEnv, valueOptions, 100);
     expect(value).toHaveLength(100);
     expect(value.every((row) => row.modelKey === "budget")).toBe(true);
-    expect(queries).toHaveLength(4); // run list + three stable snapshot buckets
+    expect(queries).toHaveLength(5); // persisted + fresh run list, three snapshot buckets
 
     const quality = await getWinnerTimeline(trackingEnv, qualityOptions, 100);
     expect(quality).toHaveLength(100);
     expect(quality.every((row) => row.modelKey === "quality")).toBe(true);
-    expect(queries).toHaveLength(4); // different scoring, zero additional D1 reads
+    expect(queries).toHaveLength(5); // different scoring, zero additional D1 reads
 
     await insertRun(db, 106, "success");
     await insertRow(db, 106, model({ modelKey: "new", intelligence: 80 }));
@@ -367,16 +372,18 @@ describe("cached history reads", () => {
         `UPDATE fetch_runs SET completed_at = '2026-01-02', default_winner_model_key = 'new' WHERE id = 106`,
       )
       .run();
+    await outdateSnapshots(db);
     advance(61); // refresh run list; immutable snapshot data stays cached
     queries.length = 0;
     const updated = await getWinnerTimeline(trackingEnv, valueOptions, 100);
     expect(updated).toHaveLength(100);
     expect(updated.at(-1)?.modelKey).toBe("new");
     expect(updated.some((row) => row.runId === 6)).toBe(false);
-    expect(queries).toHaveLength(3); // list + oldest/newest boundary, not the middle
+    expect(queries).toHaveLength(4); // persisted + fresh list, oldest/newest boundary, not the middle
 
     // Pruned runs must disappear even while their snapshot data is cached.
     await db.prepare("DELETE FROM fetch_runs WHERE id = 60").run();
+    await outdateSnapshots(db);
     advance(61);
     const pruned = await getWinnerTimeline(trackingEnv, valueOptions, 100);
     expect(pruned.some((row) => row.runId === 60)).toBe(false);
@@ -385,10 +392,135 @@ describe("cached history reads", () => {
     const summaries = await getModelSummaries(trackingEnv);
     expect(summaries.find((row) => row.model_key === "quality")?.samples).toBe(104);
     expect(await getModelSummaries(trackingEnv)).toEqual(summaries);
-    expect(queries).toHaveLength(5); // run list + persisted summaries + three new buckets
+    // Persisted summaries and run list, bucket aggregates, three new buckets.
+    expect(queries).toHaveLength(6);
     advance(3600);
     await getModelSummaries(trackingEnv);
-    expect(queries).toHaveLength(7); // only run list + persisted summaries; no full-history scan
+    expect(queries).toHaveLength(7); // only the persisted summaries; no full-history scan
+  });
+
+  it("reads a bounded number of rows from a full retention window", async () => {
+    await seedHistory(900, 20);
+    const { trackingEnv, rowsRead } = trackReads();
+    const options = { ...DEFAULT_SCORE_OPTIONS, calc: "div" as const };
+    const readAll = async (bindings: Bindings) => ({
+      runs: await getRuns(bindings, 250),
+      winners: await getDefaultWinnerTimeline(bindings, 500),
+      custom: await getWinnerTimeline(bindings, options, 500),
+      summaries: await getModelSummaries(bindings),
+      timeline: await getTimelineForModel(bindings, "model-20", 2000),
+    });
+    await readAll(env);
+
+    // The hourly job: drop the oldest run, store a new one.
+    await pruneStoredRunData(env, { keepRuns: 899 });
+    const runId = await createFetchRun(env, "test", "2026-06-01T00:00:00.000Z");
+    await storeModelResults(env, runId, [
+      model({ modelKey: "model-20", name: "Model 20 renamed", intelligence: 90 }),
+      model({ modelKey: "brand-new", name: "Brand new", intelligence: 95 }),
+    ]);
+    await completeFetchRun(env, runId, completion("2026-06-01T00:01:00.000Z"));
+
+    // First view after a run: only the new run's model rows, never the 18,000
+    // stored ones or a whole 50-run bucket.
+    rowsRead();
+    await getModelSummaries(trackingEnv);
+    expect(rowsRead()).toBeLessThan(1000);
+    await getTimelineForModel(trackingEnv, "model-20", 2000);
+    expect(rowsRead()).toBeLessThan(10);
+    const updated = await readAll(env);
+
+    // Later misses in any data center (there is no Workers cache here).
+    rowsRead();
+    await getRuns(trackingEnv, 250);
+    await getDefaultWinnerTimeline(trackingEnv, 500);
+    await getModelSummaries(trackingEnv);
+    await getTimelineForModel(trackingEnv, "model-20", 2000);
+    expect(rowsRead()).toBeLessThan(20);
+    await getWinnerTimeline(trackingEnv, options, 500);
+    expect(rowsRead()).toBeLessThanOrEqual(3 * 500 + 10);
+    await getResultsForRun(trackingEnv, 500);
+    expect(rowsRead()).toBeLessThanOrEqual(20 + 1);
+
+    // The projections must equal what a rebuild from the source rows returns.
+    expect(updated.summaries.find((row) => row.model_key === "model-20")).toEqual({
+      model_key: "model-20",
+      name: "Model 20 renamed",
+      samples: 900,
+      latest_at: "2026-06-01T00:01:00.000Z",
+    });
+    expect(updated.summaries.find((row) => row.model_key === "model-1")?.samples).toBe(899);
+    expect(updated.timeline.map((row) => row.runId)).toEqual(
+      Array.from({ length: 900 }, (_, index) => index + 2),
+    );
+    for (const table of [
+      "read_snapshots",
+      "model_summary_snapshots",
+      "model_timeline_snapshots",
+      "score_snapshots",
+    ]) {
+      await db.prepare(`DELETE FROM ${table}`).run();
+    }
+    expect(await readAll(env)).toEqual(updated);
+  }, 30_000);
+
+  it("extends summary snapshots written before run_bits existed", async () => {
+    await seedHistory(30, 3);
+    const summaries = await getModelSummaries(env);
+    await db
+      .prepare(
+        `UPDATE model_summary_snapshots SET data = (
+           SELECT json_group_array(json_remove(value, '$.run_bits')) FROM json_each(data)
+         )`,
+      )
+      .run();
+    await outdateSnapshots(db);
+    expect(await getModelSummaries(env)).toEqual(summaries);
+
+    await pruneStoredRunData(env, { keepRuns: 29 });
+    expect((await getModelSummaries(env)).map((row) => row.samples)).toEqual([29, 29, 29]);
+  });
+
+  it("adds late and repaired runs to a persisted model timeline", async () => {
+    await seedHistory(40, 1);
+    await db.prepare("DELETE FROM model_results WHERE run_id = 20").run();
+    await db.prepare("UPDATE fetch_runs SET status = 'error' WHERE id = 20").run();
+    const runIds = async () =>
+      (await getTimelineForModel(env, "model-1", 2000)).map((row) => row.runId);
+    const others = Array.from({ length: 40 }, (_, index) => index + 1).filter((id) => id !== 20);
+    expect(await runIds()).toEqual(others);
+
+    // An unfinished run is hidden, but must not be skipped once it completes.
+    const runId = await createFetchRun(env, "test", "2026-06-01T00:00:00.000Z");
+    await storeModelResults(env, runId, [model({ modelKey: "model-1" })]);
+    expect(await runIds()).toEqual(others);
+    await completeFetchRun(env, runId, completion("2026-06-01T00:01:00.000Z"));
+    expect(await runIds()).toEqual([...others, runId]);
+
+    await storeModelResults(env, 20, [model({ modelKey: "model-1" })]);
+    await completeFetchRun(env, 20, completion("2026-01-01T20:00:00.000Z"));
+    expect(await runIds()).toEqual([...others.slice(0, 19), 20, ...others.slice(19), runId]);
+  });
+
+  it("outdates persisted run lists on every run state change", async () => {
+    const status = async () => (await getRuns(env, 1)).map((run) => [run.id, run.status]);
+    expect(await status()).toEqual([]);
+    const first = await createFetchRun(env, "test", "2026-01-01T00:00:00.000Z");
+    expect(await status()).toEqual([[first, "running"]]);
+    await markStaleRunningRuns(env);
+    expect(await status()).toEqual([[first, "error"]]);
+
+    const second = await createFetchRun(env, "test", "2026-01-02T00:00:00.000Z");
+    await storeModelResults(env, second, [model()]);
+    expect(await status()).toEqual([[second, "running"]]);
+    await completeFetchRun(env, second, completion("2026-01-02T00:01:00.000Z"));
+    expect(await status()).toEqual([[second, "success"]]);
+    await failFetchRun(env, second, { error: "failed", durationMs: 1 });
+    expect(await status()).toEqual([[second, "error"]]);
+
+    expect(await getRuns(env, 10)).toHaveLength(2);
+    await pruneStoredRunData(env, { keepRuns: 1 });
+    expect(await getRuns(env, 10)).toHaveLength(1);
   });
 });
 
@@ -519,12 +651,86 @@ async function applyMigrations(database: D1Database): Promise<void> {
     "../drizzle/0002_nifty_invisible_woman.sql",
     "../drizzle/0003_tan_toxin.sql",
     "../drizzle/0004_durable_history_snapshots.sql",
+    "../drizzle/0005_read_snapshots.sql",
   ]) {
     const sql = await readText(new URL(path, import.meta.url));
     for (const statement of sql.split("--> statement-breakpoint")) {
       if (statement.trim()) await database.prepare(statement).run();
     }
   }
+}
+
+/** Hourly successful runs from 2026-01-01, each holding the same `models` models. */
+async function seedHistory(runs: number, models: number): Promise<void> {
+  await db
+    .prepare(
+      `WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < ?)
+       INSERT INTO fetch_runs
+         (id, source_url, status, started_at, completed_at, parser_version, default_winner_model_key)
+       SELECT id, 'test', 'success',
+              strftime('%Y-%m-%dT%H:%M:%fZ', '2026-01-01', '+' || id || ' hours'),
+              strftime('%Y-%m-%dT%H:%M:%fZ', '2026-01-01', '+' || id || ' hours'),
+              'test', 'model-' || ?
+       FROM n`,
+    )
+    .bind(runs, models)
+    .run();
+  await db
+    .prepare(
+      `WITH RECURSIVE n(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM n WHERE id < ?)
+       INSERT INTO model_results
+         (run_id, model_key, name, cost_per_task, intelligence, raw_result_json)
+       SELECT fr.id, 'model-' || n.id, 'Model ' || n.id, 1, n.id, '{}'
+       FROM fetch_runs fr CROSS JOIN n`,
+    )
+    .bind(models)
+    .run();
+}
+
+/** Counts D1's own rows_read; calling rowsRead() returns and resets the total. */
+function trackReads() {
+  let total = 0;
+  const track = (statement: D1PreparedStatement) => {
+    const all = async () => {
+      const result = await statement.all();
+      total += result.meta.rows_read;
+      return result;
+    };
+    return {
+      bind: (...values: unknown[]) => track(statement.bind(...values)),
+      all,
+      run: all,
+      first: async () => (await all()).results[0] ?? null,
+    };
+  };
+  return {
+    trackingEnv: {
+      DB: { prepare: (query: string) => track(db.prepare(query)) },
+    } as unknown as Bindings,
+    rowsRead() {
+      const read = total;
+      total = 0;
+      return read;
+    },
+  };
+}
+
+/** What the write path does itself; needed after editing fetch_runs directly. */
+async function outdateSnapshots(database: D1Database): Promise<void> {
+  await database.prepare("DELETE FROM read_snapshots WHERE key <> 'fetch-runs'").run();
+}
+
+function completion(completedAt: string) {
+  return {
+    durationMs: 1,
+    httpStatus: 200,
+    htmlBytes: 1,
+    htmlSha256: "hash",
+    htmlGzipBytes: 1,
+    modelCount: 1,
+    resultCount: 1,
+    completedAt,
+  };
 }
 
 async function readText(url: URL): Promise<string> {

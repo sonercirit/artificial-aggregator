@@ -75,6 +75,32 @@ export const modelSummarySnapshots = sqliteTable("model_summary_snapshots", {
   data: text("data").notNull(),
 });
 
+/** One compressed history per model; retention removes it with its newest run. */
+export const modelTimelineSnapshots = sqliteTable(
+  "model_timeline_snapshots",
+  {
+    modelKey: text("model_key").primaryKey(),
+    lastResultId: integer("last_result_id").notNull(),
+    lastRunId: integer("last_run_id")
+      .notNull()
+      .references(() => fetchRuns.id, { onDelete: "cascade" }),
+    data: text("data").notNull(),
+  },
+  (table) => ({
+    lastRunIdx: index("model_timeline_snapshots_last_run_idx").on(table.lastRunId),
+  }),
+);
+
+/**
+ * Compressed lists derived from fetch_runs, valid while their revision equals
+ * that of the "fetch-runs" row, which counts every change to the table.
+ */
+export const readSnapshots = sqliteTable("read_snapshots", {
+  key: text("key").primaryKey(),
+  revision: integer("revision").notNull(),
+  data: text("data").notNull(),
+});
+
 export const modelResults = sqliteTable(
   "model_results",
   {
