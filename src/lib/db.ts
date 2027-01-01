@@ -103,6 +103,11 @@ const DEFAULT_KEEP_RAW_RESULT_RUNS = 72;
 const DEFAULT_MODEL_MAINTENANCE_ROWS = 600;
 const DEFAULT_DELETE_RUNS_PER_PASS = 1;
 
+/** read_snapshots row whose revision counts every change to fetch_runs. */
+const RUNS_REVISION_KEY = "fetch-runs";
+/** New samples a model collects (one per hour) before its timeline snapshot is rewritten. */
+const TIMELINE_SNAPSHOT_ROWS = 24;
+
 // ---------------------------------------------------------------------------
 // Run lifecycle
 // ---------------------------------------------------------------------------
@@ -112,19 +117,18 @@ export async function createFetchRun(
   sourceUrl: string,
   startedAt?: string,
 ): Promise<number> {
-  const result = startedAt
-    ? await env.DB.prepare(
-        `INSERT INTO fetch_runs (source_url, status, parser_version, started_at)
-         VALUES (?, 'running', ?, ?)`,
-      )
-        .bind(sourceUrl, PARSER_VERSION, startedAt)
-        .run()
-    : await env.DB.prepare(
-        `INSERT INTO fetch_runs (source_url, status, parser_version)
-         VALUES (?, 'running', ?)`,
-      )
-        .bind(sourceUrl, PARSER_VERSION)
-        .run();
+  const result = await mutateRuns(
+    env,
+    startedAt
+      ? env.DB.prepare(
+          `INSERT INTO fetch_runs (source_url, status, parser_version, started_at)
+           VALUES (?, 'running', ?, ?)`,
+        ).bind(sourceUrl, PARSER_VERSION, startedAt)
+      : env.DB.prepare(
+          `INSERT INTO fetch_runs (source_url, status, parser_version)
+           VALUES (?, 'running', ?)`,
+        ).bind(sourceUrl, PARSER_VERSION),
+  );
 
   const id = Number(result.meta.last_row_id);
   if (!Number.isFinite(id) || id <= 0) {
@@ -148,17 +152,18 @@ export async function updateFetchRunProgress(
   runId: number,
   input: RunProgressInput,
 ): Promise<void> {
-  await env.DB.prepare(
-    `UPDATE fetch_runs
-     SET http_status = COALESCE(?, http_status),
-         html_bytes = COALESCE(?, html_bytes),
-         html_sha256 = COALESCE(?, html_sha256),
-         html_gzip_bytes = COALESCE(?, html_gzip_bytes),
-         model_count = COALESCE(?, model_count),
-         result_count = COALESCE(?, result_count)
-     WHERE id = ?`,
-  )
-    .bind(
+  await mutateRuns(
+    env,
+    env.DB.prepare(
+      `UPDATE fetch_runs
+       SET http_status = COALESCE(?, http_status),
+           html_bytes = COALESCE(?, html_bytes),
+           html_sha256 = COALESCE(?, html_sha256),
+           html_gzip_bytes = COALESCE(?, html_gzip_bytes),
+           model_count = COALESCE(?, model_count),
+           result_count = COALESCE(?, result_count)
+       WHERE id = ?`,
+    ).bind(
       input.httpStatus ?? null,
       input.htmlBytes ?? null,
       input.htmlSha256 ?? null,
@@ -166,8 +171,8 @@ export async function updateFetchRunProgress(
       input.modelCount ?? null,
       input.resultCount ?? null,
       runId,
-    )
-    .run();
+    ),
+  );
 }
 
 export type CompleteRunInput = {
@@ -186,29 +191,30 @@ export async function completeFetchRun(
   runId: number,
   input: CompleteRunInput,
 ): Promise<void> {
-  await env.DB.prepare(
-    `UPDATE fetch_runs
-     SET status = 'success',
-         completed_at = ?,
-         duration_ms = ?,
-         http_status = ?,
-         html_bytes = ?,
-         html_sha256 = ?,
-         html_gzip_bytes = ?,
-         model_count = ?,
-         result_count = ?,
-         default_winner_model_key = (
-           SELECT mr.model_key
-           FROM model_results mr
-           WHERE mr.run_id = ?
-             AND ${SCOREABLE_SQL}
-           ORDER BY mr.intelligence DESC, LOWER(mr.name) ASC, mr.id ASC
-           LIMIT 1
-         ),
-         error = NULL
-     WHERE id = ?`,
-  )
-    .bind(
+  await mutateRuns(
+    env,
+    env.DB.prepare(
+      `UPDATE fetch_runs
+       SET status = 'success',
+           completed_at = ?,
+           duration_ms = ?,
+           http_status = ?,
+           html_bytes = ?,
+           html_sha256 = ?,
+           html_gzip_bytes = ?,
+           model_count = ?,
+           result_count = ?,
+           default_winner_model_key = (
+             SELECT mr.model_key
+             FROM model_results mr
+             WHERE mr.run_id = ?
+               AND ${SCOREABLE_SQL}
+             ORDER BY mr.intelligence DESC, LOWER(mr.name) ASC, mr.id ASC
+             LIMIT 1
+           ),
+           error = NULL
+       WHERE id = ?`,
+    ).bind(
       input.completedAt ?? new Date().toISOString(),
       input.durationMs,
       input.httpStatus,
@@ -219,8 +225,8 @@ export async function completeFetchRun(
       input.resultCount,
       runId,
       runId,
-    )
-    .run();
+    ),
+  );
 }
 
 export async function failFetchRun(
@@ -235,19 +241,20 @@ export async function failFetchRun(
     htmlGzipBytes?: number | null;
   },
 ): Promise<void> {
-  await env.DB.prepare(
-    `UPDATE fetch_runs
-     SET status = 'error',
-         completed_at = ?,
-         duration_ms = ?,
-         http_status = COALESCE(?, http_status),
-         html_bytes = COALESCE(?, html_bytes),
-         html_sha256 = COALESCE(?, html_sha256),
-         html_gzip_bytes = COALESCE(?, html_gzip_bytes),
-         error = ?
-     WHERE id = ?`,
-  )
-    .bind(
+  await mutateRuns(
+    env,
+    env.DB.prepare(
+      `UPDATE fetch_runs
+       SET status = 'error',
+           completed_at = ?,
+           duration_ms = ?,
+           http_status = COALESCE(?, http_status),
+           html_bytes = COALESCE(?, html_bytes),
+           html_sha256 = COALESCE(?, html_sha256),
+           html_gzip_bytes = COALESCE(?, html_gzip_bytes),
+           error = ?
+       WHERE id = ?`,
+    ).bind(
       new Date().toISOString(),
       input.durationMs,
       input.httpStatus ?? null,
@@ -256,8 +263,8 @@ export async function failFetchRun(
       input.htmlGzipBytes ?? null,
       input.error.slice(0, 4000),
       runId,
-    )
-    .run();
+    ),
+  );
 }
 
 /**
@@ -271,19 +278,20 @@ export async function markStaleRunningRuns(
   const now = new Date();
   const cutoff = new Date(now.getTime() - olderThanMs).toISOString();
   const nowIso = now.toISOString();
-  const result = await env.DB.prepare(
-    `UPDATE fetch_runs
-     SET status = 'error',
-         completed_at = ?,
-         duration_ms = COALESCE(duration_ms, ?),
-         error = 'Worker was canceled or timed out before it could record a failure. raw_chunks=' ||
-           (SELECT COUNT(*) FROM raw_html_chunks WHERE raw_html_chunks.run_id = fetch_runs.id) ||
-           ', model_rows=' ||
-           (SELECT COUNT(*) FROM model_results WHERE model_results.run_id = fetch_runs.id)
-     WHERE status = 'running' AND started_at < ?`,
-  )
-    .bind(nowIso, olderThanMs, cutoff)
-    .run();
+  const result = await mutateRuns(
+    env,
+    env.DB.prepare(
+      `UPDATE fetch_runs
+       SET status = 'error',
+           completed_at = ?,
+           duration_ms = COALESCE(duration_ms, ?),
+           error = 'Worker was canceled or timed out before it could record a failure. raw_chunks=' ||
+             (SELECT COUNT(*) FROM raw_html_chunks WHERE raw_html_chunks.run_id = fetch_runs.id) ||
+             ', model_rows=' ||
+             (SELECT COUNT(*) FROM model_results WHERE model_results.run_id = fetch_runs.id)
+       WHERE status = 'running' AND started_at < ?`,
+    ).bind(nowIso, olderThanMs, cutoff),
+  );
 
   return Number(result.meta.changes ?? 0);
 }
@@ -374,8 +382,15 @@ export async function storeModelResults(
   }
 
   await env.DB.prepare("DELETE FROM score_snapshots WHERE run_id = ?").bind(runId).run();
-  await env.DB.prepare("DELETE FROM model_summary_snapshots WHERE bucket_id = ?")
-    .bind(Math.floor(runId / 50))
+  // A run newer than a snapshot is not part of it, so the usual hourly insert
+  // keeps every history projection; only replacing a covered run drops them.
+  await env.DB.prepare(
+    "DELETE FROM model_summary_snapshots WHERE bucket_id = ? AND last_run_id >= ?",
+  )
+    .bind(Math.floor(runId / 50), runId)
+    .run();
+  await env.DB.prepare("DELETE FROM model_timeline_snapshots WHERE last_run_id >= ?")
+    .bind(runId)
     .run();
   await env.DB.prepare("DELETE FROM model_results WHERE run_id = ?").bind(runId).run();
 
@@ -461,6 +476,8 @@ export async function storeModelResults(
     ),
   );
 
+  statements.push(bumpRunsRevision(env));
+
   try {
     await batchStatements(env, statements, 80);
   } catch (error) {
@@ -540,41 +557,43 @@ export async function pruneStoredRunData(
     .bind(keepRawRuns)
     .run();
 
-  const prunedRunMetadata = await env.DB.prepare(
-    `UPDATE fetch_runs
-     SET raw_html_encoding = 'pruned'
-     WHERE raw_html_encoding <> 'pruned'
-       AND id NOT IN (
-         SELECT id FROM fetch_runs
-         ORDER BY started_at DESC, id DESC
-         LIMIT ?
-       )`,
-  )
-    .bind(keepRawRuns)
-    .run();
+  const prunedRunMetadata = await mutateRuns(
+    env,
+    env.DB.prepare(
+      `UPDATE fetch_runs
+       SET raw_html_encoding = 'pruned'
+       WHERE raw_html_encoding <> 'pruned'
+         AND id NOT IN (
+           SELECT id FROM fetch_runs
+           ORDER BY started_at DESC, id DESC
+           LIMIT ?
+         )`,
+    ).bind(keepRawRuns),
+  );
 
   // Delete at most one complete old snapshot before row-level cleanup. A
   // cascade releases contiguous table/index pages, which is the reliable way
   // to recover when SQLite has reached its maximum page count. Replacing one
   // legacy 500+ row snapshot with a scoreable-only snapshot also steadily
   // reduces the live data set without bursting D1's daily write allowance.
-  const deletedRunsResult = await env.DB.prepare(
-    `DELETE FROM fetch_runs
-     WHERE id IN (
-       SELECT id
-       FROM fetch_runs
-       WHERE id NOT IN (
-         SELECT id FROM fetch_runs
-         ORDER BY started_at DESC, id DESC
+  const deletedRunsResult = await mutateRuns<{ id: number }>(
+    env,
+    env.DB.prepare(
+      `DELETE FROM fetch_runs
+       WHERE id IN (
+         SELECT id
+         FROM fetch_runs
+         WHERE id NOT IN (
+           SELECT id FROM fetch_runs
+           ORDER BY started_at DESC, id DESC
+           LIMIT ?
+         )
+         ORDER BY started_at ASC, id ASC
          LIMIT ?
        )
-       ORDER BY started_at ASC, id ASC
-       LIMIT ?
-     )
-     RETURNING id`,
-  )
-    .bind(keepRuns, maxRunsPerPass)
-    .run<{ id: number }>();
+       RETURNING id`,
+    ).bind(keepRuns, maxRunsPerPass),
+  );
   const deletedRuns = deletedRunsResult.results?.length ?? 0;
   if (deletedRuns > 0) modelRowsRemaining = 0;
 
@@ -663,12 +682,17 @@ export async function getRun(env: Bindings, runId: number): Promise<FetchRun | n
 }
 
 export async function getRuns(env: Bindings, limit = 100): Promise<FetchRun[]> {
-  return readRows<FetchRun>(
-    env,
-    `SELECT * FROM fetch_runs
-     ORDER BY started_at DESC, id DESC
-     LIMIT ?`,
-    [limit],
+  return cachedRead(["runs-v1", limit], 60, () =>
+    readRunsSnapshot(env, `runs-v1:${limit}`, async () => {
+      const { results = [] } = await env.DB.prepare(
+        `SELECT * FROM fetch_runs
+         ORDER BY started_at DESC, id DESC
+         LIMIT ?`,
+      )
+        .bind(limit)
+        .all<FetchRun>();
+      return results;
+    }),
   );
 }
 
@@ -688,125 +712,240 @@ export async function getResultsForRun(env: Bindings, runId: number): Promise<Pa
   const results = await readRows<ModelResultRow>(
     env,
     `SELECT * FROM model_results
-     WHERE run_id = ?
-     ORDER BY name ASC`,
+     WHERE run_id = ?`,
     [runId],
   );
 
-  return results.map(rowToModelResult);
+  // Sorting in SQL would read every row a second time through the sorter.
+  return results
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+    .map(rowToModelResult);
 }
 
 export async function getModelSummaries(env: Bindings): Promise<ModelSummary[]> {
-  return cachedRead(["model-summaries-v2"], 5 * 60, async () => {
-    const runs = await getSuccessfulTimelineRuns(env, 2_147_483_647);
-    // Load all compact bucket aggregates in one query. First-time backfill then
-    // needs at most two queries per bucket, below the free per-request limit.
-    const { results: stored = [] } = await env.DB.prepare(
-      "SELECT bucket_id, run_ids, data FROM model_summary_snapshots",
-    )
-      .bind()
-      .all<{ bucket_id: number; run_ids: string; data: string }>();
-    const snapshots = new Map(stored.map((row) => [row.bucket_id, row]));
-    const models = new Map<string, ModelSummary>();
-    const buckets = batchRunIds(runs.map((run) => run.id));
-    let writesRemaining = Math.max(0, 45 - buckets.length);
-    for (const ids of buckets) {
-      const bucketId = Math.floor(ids[0] / 50);
-      const runIds = JSON.stringify(ids);
-      const snapshot = snapshots.get(bucketId);
-      let summaries: ModelSummary[];
-      if (snapshot?.run_ids === runIds) {
-        summaries = JSON.parse(snapshot.data);
-      } else {
-        // Aggregate in SQL: expanding every scoring snapshot here would move
-        // the entire history into the Worker's limited CPU/memory budget.
-        const { results = [] } = await env.DB.prepare(
-          `SELECT mr.model_key, mr.name, COUNT(*) AS samples, MAX(fr.completed_at) AS latest_at
-           FROM model_results mr
-           JOIN fetch_runs fr ON fr.id = mr.run_id
-           WHERE mr.run_id IN (${ids.map(() => "?").join(", ")})
-             AND fr.status = 'success'
-             AND ${SCOREABLE_SQL}
-           GROUP BY mr.model_key`,
-        )
-          .bind(...ids)
-          .all<ModelSummary>();
-        summaries = results;
-        try {
-          if (writesRemaining > 0) {
-            writesRemaining--;
-            await env.DB.prepare(
-              `INSERT INTO model_summary_snapshots (bucket_id, run_ids, last_run_id, data)
-             SELECT ?, ?, id, ? FROM fetch_runs WHERE id = ?
-             ON CONFLICT(bucket_id) DO UPDATE SET
-               run_ids = excluded.run_ids,
-               last_run_id = excluded.last_run_id,
-               data = excluded.data`,
-            )
-              .bind(bucketId, runIds, JSON.stringify(summaries), ids[ids.length - 1])
-              .run();
+  return cachedRead(["model-summaries-v3"], 5 * 60, () =>
+    readRunsSnapshot(env, "model-summaries-v1", async () => {
+      // Not the edge-cached list: a stale one would be persisted as current.
+      const runs = await readSuccessfulRuns(env);
+      const runsById = new Map(runs.map((run) => [run.id, run]));
+      // Load all compact bucket aggregates in one query. First-time backfill then
+      // needs at most two queries per bucket, below the free per-request limit.
+      const { results: stored = [] } = await env.DB.prepare(
+        "SELECT bucket_id, run_ids, data FROM model_summary_snapshots",
+      )
+        .bind()
+        .all<{ bucket_id: number; run_ids: string; data: string }>();
+      const snapshots = new Map(stored.map((row) => [row.bucket_id, row]));
+      const buckets = batchRunIds(runs.map((run) => run.id));
+      const all: BucketSummary[] = [];
+      let writesRemaining = Math.max(0, 44 - buckets.length);
+      for (const ids of buckets) {
+        const bucketId = Math.floor(ids[0] / 50);
+        const runIds = JSON.stringify(ids);
+        const snapshot = snapshots.get(bucketId);
+        let summaries: BucketSummary[] = snapshot ? JSON.parse(snapshot.data) : [];
+        if (snapshot?.run_ids !== runIds) {
+          // The newest bucket gains and the oldest loses a run every hour. Read
+          // model rows only for runs the aggregate has not seen; run_bits is
+          // enough to subtract pruned ones. Older rows without it are rebuilt.
+          const known = new Set<number>(
+            snapshot && summaries[0]?.run_bits !== undefined ? JSON.parse(snapshot.run_ids) : [],
+          );
+          const missing = ids.filter((id) => !known.has(id));
+          summaries = mergeSummaries([
+            ...retainRuns(
+              summaries,
+              ids.map((id) => runsById.get(id)!),
+            ),
+            ...(missing.length > 0 ? await aggregateRuns(env, missing) : []),
+          ]);
+          try {
+            if (writesRemaining > 0) {
+              writesRemaining--;
+              await env.DB.prepare(
+                `INSERT INTO model_summary_snapshots (bucket_id, run_ids, last_run_id, data)
+                 SELECT ?, ?, id, ? FROM fetch_runs WHERE id = ?
+                 ON CONFLICT(bucket_id) DO UPDATE SET
+                   run_ids = excluded.run_ids,
+                   last_run_id = excluded.last_run_id,
+                   data = excluded.data`,
+              )
+                .bind(bucketId, runIds, JSON.stringify(summaries), ids[ids.length - 1])
+                .run();
+            }
+          } catch (error) {
+            console.warn("Could not persist model summaries", error);
           }
-        } catch (error) {
-          console.warn("Could not persist model summaries", error);
         }
+        all.push(...summaries);
       }
-      for (const summary of summaries) {
-        const previous = models.get(summary.model_key);
-        if (!previous) {
-          models.set(summary.model_key, { ...summary });
-          continue;
-        }
-        previous.samples += summary.samples;
-        if ((summary.latest_at ?? "") > (previous.latest_at ?? "")) {
-          previous.name = summary.name;
-          previous.latest_at = summary.latest_at;
-        }
+      return mergeSummaries(all)
+        .map(({ run_bits: _, ...summary }) => summary)
+        .sort((a, b) => a.name.localeCompare(b.name));
+    }),
+  );
+}
+
+/** A bucket's aggregate; bit `run_id % 50` of run_bits marks each sampled run. */
+type BucketSummary = ModelSummary & { run_bits?: number };
+
+/** Aggregate in SQL: expanding scoring snapshots here would cost Worker CPU. */
+async function aggregateRuns(env: Bindings, ids: number[]): Promise<BucketSummary[]> {
+  // Unary + keeps the planner on the primary key; the status index would walk
+  // every successful run for each bucket.
+  const { results = [] } = await env.DB.prepare(
+    `SELECT mr.model_key, mr.name, COUNT(*) AS samples, MAX(fr.completed_at) AS latest_at,
+            SUM(1 << (mr.run_id % 50)) AS run_bits
+     FROM model_results mr
+     JOIN fetch_runs fr ON fr.id = mr.run_id
+     WHERE mr.run_id IN (${ids.map(() => "?").join(", ")})
+       AND +fr.status = 'success'
+       AND ${SCOREABLE_SQL}
+     GROUP BY mr.model_key`,
+  )
+    .bind(...ids)
+    .all<BucketSummary>();
+  return results;
+}
+
+/** Narrows one bucket's aggregates to the runs that still exist. */
+function retainRuns(summaries: BucketSummary[], runs: TimelineRun[]): BucketSummary[] {
+  return summaries.flatMap((summary) => {
+    const retained = { ...summary, samples: 0, latest_at: null as string | null, run_bits: 0 };
+    for (const run of runs) {
+      // Arithmetic, because JavaScript's bitwise operators stop at 32 bits.
+      const bit = 2 ** (run.id % 50);
+      if (Math.floor((summary.run_bits ?? 0) / bit) % 2 === 0) continue;
+      retained.samples++;
+      retained.run_bits += bit;
+      if ((run.completed_at ?? "") > (retained.latest_at ?? "")) {
+        retained.latest_at = run.completed_at;
       }
     }
-    return [...models.values()].sort((a, b) => a.name.localeCompare(b.name));
+    return retained.samples > 0 ? [retained] : [];
   });
 }
 
+/** Sums aggregates of disjoint runs; the latest sample supplies the name. */
+function mergeSummaries(summaries: BucketSummary[]): BucketSummary[] {
+  const models = new Map<string, BucketSummary>();
+  for (const summary of summaries) {
+    const previous = models.get(summary.model_key);
+    if (!previous) {
+      models.set(summary.model_key, { ...summary });
+      continue;
+    }
+    previous.samples += summary.samples;
+    previous.run_bits = (previous.run_bits ?? 0) + (summary.run_bits ?? 0);
+    if ((summary.latest_at ?? "") > (previous.latest_at ?? "")) {
+      previous.name = summary.name;
+      previous.latest_at = summary.latest_at;
+    }
+  }
+  return [...models.values()];
+}
+
+/**
+ * One model's full history. The persisted part is extended with only the rows
+ * inserted since: model_results ids always grow, even when an old run is repaired.
+ */
 export async function getTimelineForModel(
   env: Bindings,
   modelKey: string,
   limit = 1000,
 ): Promise<TimelineResult[]> {
-  const results = await readRows<ModelResultRow & TimelineColumns>(
-    env,
-    `SELECT
-        mr.*,
-        fr.id AS timeline_run_id,
-        fr.started_at AS timeline_started_at,
-        fr.completed_at AS timeline_completed_at
-     FROM model_results mr
-     JOIN fetch_runs fr ON fr.id = mr.run_id
-     WHERE mr.model_key = ?
-       AND fr.status = 'success'
-       AND ${SCOREABLE_SQL}
-     ORDER BY fr.completed_at ASC, fr.id ASC
-     LIMIT ?`,
-    [modelKey, limit],
-    5 * 60,
-  );
+  const timeline = await cachedRead(["model-timeline-v1", modelKey], 5 * 60, async () => {
+    const snapshot = await env.DB.prepare(
+      `SELECT last_result_id, data, (SELECT MIN(started_at) FROM fetch_runs) AS oldest_started_at
+       FROM model_timeline_snapshots
+       WHERE model_key = ?`,
+    )
+      .bind(modelKey)
+      .first<{ last_result_id: number; data: string; oldest_started_at: string }>();
+    // Retention always removes the oldest runs first.
+    const stored = snapshot
+      ? (JSON.parse(await gunzipBase64ChunksToString([snapshot.data])) as TimelineResult[]).filter(
+          (row) => row.runStartedAt >= snapshot.oldest_started_at,
+        )
+      : [];
 
-  return results.map(rowToTimelineResult);
+    const { results: added = [] } = await env.DB.prepare(
+      `SELECT
+          mr.*,
+          fr.status AS timeline_run_status,
+          fr.id AS timeline_run_id,
+          fr.started_at AS timeline_started_at,
+          fr.completed_at AS timeline_completed_at
+       FROM model_results mr
+       JOIN fetch_runs fr ON fr.id = mr.run_id
+       WHERE mr.model_key = ?
+         AND mr.id > ?
+         AND ${SCOREABLE_SQL}
+       ORDER BY mr.id ASC`,
+    )
+      .bind(modelKey, snapshot?.last_result_id ?? 0)
+      .all<ModelResultRow & TimelineColumns & { timeline_run_status: FetchRunStatus }>();
+
+    // Rows of an unfinished run may still count later, so stop persisting there.
+    const unfinished = added.findIndex((row) => row.timeline_run_status !== "success");
+    const settled = unfinished < 0 ? added : added.slice(0, unfinished);
+    if (settled.length >= TIMELINE_SNAPSHOT_ROWS) {
+      const rows = [...stored, ...settled.map(rowToTimelineResult)];
+      try {
+        const { chunks } = await gzipStringToBase64Chunks(JSON.stringify(rows));
+        await env.DB.prepare(
+          `INSERT INTO model_timeline_snapshots (model_key, last_result_id, last_run_id, data)
+           SELECT ?, ?, id, ? FROM fetch_runs WHERE id = ?
+           ON CONFLICT(model_key) DO UPDATE SET
+             last_result_id = excluded.last_result_id,
+             last_run_id = excluded.last_run_id,
+             data = excluded.data`,
+        )
+          .bind(
+            modelKey,
+            settled[settled.length - 1].id,
+            chunks.join(""),
+            Math.max(...rows.map((row) => row.runId)),
+          )
+          .run();
+      } catch (error) {
+        console.warn("Could not persist model timeline", error);
+      }
+    }
+
+    return [
+      ...stored,
+      ...added.filter((row) => row.timeline_run_status === "success").map(rowToTimelineResult),
+    ].sort(
+      (a, b) => (a.runCompletedAt ?? "").localeCompare(b.runCompletedAt ?? "") || a.runId - b.runId,
+    );
+  });
+
+  return timeline.slice(0, limit);
 }
 
 export async function getSuccessfulTimelineRuns(
   env: Bindings,
   limit = 500,
 ): Promise<TimelineRun[]> {
-  return readRows<TimelineRun>(
-    env,
-    `SELECT fr.id, fr.started_at, fr.completed_at
-     FROM fetch_runs fr
-     WHERE fr.status = 'success'
-       AND fr.default_winner_model_key IS NOT NULL
-     ORDER BY fr.completed_at DESC, fr.id DESC
-     LIMIT ?`,
-    [limit],
-  );
+  const runs = await cachedRead(["successful-runs-v1"], 60, () => readSuccessfulRuns(env));
+  return runs.slice(0, limit);
+}
+
+/** Every retained successful run, newest first, without the per-data-center cache. */
+async function readSuccessfulRuns(env: Bindings): Promise<TimelineRun[]> {
+  return readRunsSnapshot(env, "successful-runs-v1", async () => {
+    const { results = [] } = await env.DB.prepare(
+      `SELECT fr.id, fr.started_at, fr.completed_at
+       FROM fetch_runs fr
+       WHERE fr.status = 'success'
+         AND fr.default_winner_model_key IS NOT NULL
+       ORDER BY fr.completed_at DESC, fr.id DESC`,
+    )
+      .bind()
+      .all<TimelineRun>();
+    return results;
+  });
 }
 
 /**
@@ -818,36 +957,40 @@ export async function getDefaultWinnerTimeline(
   env: Bindings,
   limit = 500,
 ): Promise<TimelineResult[]> {
-  const results = await readRows<ScoreModelResultRow & TimelineColumns>(
-    env,
-    `SELECT
-        mr.run_id,
-        mr.model_key,
-        mr.name,
-        mr.creator_name,
-        mr.release_date,
-        mr.total_cost,
-        mr.cost_per_task,
-        mr.time_per_task,
-        mr.intelligence,
-        mr.agentic,
-        mr.mmmu,
-        fr.id AS timeline_run_id,
-        fr.started_at AS timeline_started_at,
-        fr.completed_at AS timeline_completed_at
-     FROM fetch_runs fr
-     JOIN model_results mr
-       ON mr.run_id = fr.id
-      AND mr.model_key = fr.default_winner_model_key
-     WHERE fr.status = 'success'
-       AND fr.default_winner_model_key IS NOT NULL
-     ORDER BY fr.completed_at DESC, fr.id DESC
-     LIMIT ?`,
-    [limit],
-    5 * 60,
+  // One snapshot of the whole retained window serves every requested limit.
+  const winners = await cachedRead(["default-winners-v1"], 5 * 60, () =>
+    readRunsSnapshot(env, "default-winners-v1", async () => {
+      const { results = [] } = await env.DB.prepare(
+        `SELECT
+            mr.run_id,
+            mr.model_key,
+            mr.name,
+            mr.creator_name,
+            mr.release_date,
+            mr.total_cost,
+            mr.cost_per_task,
+            mr.time_per_task,
+            mr.intelligence,
+            mr.agentic,
+            mr.mmmu,
+            fr.id AS timeline_run_id,
+            fr.started_at AS timeline_started_at,
+            fr.completed_at AS timeline_completed_at
+         FROM fetch_runs fr
+         JOIN model_results mr
+           ON mr.run_id = fr.id
+          AND mr.model_key = fr.default_winner_model_key
+         WHERE fr.status = 'success'
+           AND fr.default_winner_model_key IS NOT NULL
+         ORDER BY fr.completed_at DESC, fr.id DESC`,
+      )
+        .bind()
+        .all<ScoreModelResultRow & TimelineColumns>();
+      return results;
+    }),
   );
 
-  return results.map(rowToScoreTimelineResult);
+  return winners.slice(0, limit).map(rowToScoreTimelineResult);
 }
 
 /**
@@ -868,6 +1011,8 @@ export async function getTimelineResultsForRuns(
   return cachedRead(["score-snapshots-v1", ids], 24 * 60 * 60, async () => {
     // On a miss, aggregate only that run's scoring columns. CASE avoids touching
     // model_results at all when the durable snapshot exists, even in a cold PoP.
+    // Unary + keeps the planner on the primary key; the status index would walk
+    // every successful run for each 50-run bucket.
     const { results: snapshots = [] } = await env.DB.prepare(
       `SELECT fr.id AS timeline_run_id,
               fr.started_at AS timeline_started_at,
@@ -893,7 +1038,7 @@ export async function getTimelineResultsForRuns(
        FROM fetch_runs fr
        LEFT JOIN score_snapshots ss ON ss.run_id = fr.id
        WHERE fr.id IN (${ids.map(() => "?").join(", ")})
-         AND fr.status = 'success'`,
+         AND +fr.status = 'success'`,
     )
       .bind(...ids)
       .all<{ data: string | null; models_json: string | null } & TimelineColumns>();
@@ -1091,6 +1236,56 @@ async function readRows<T>(
       .all<T>();
     return results;
   });
+}
+
+/**
+ * Lists derived from fetch_runs change at most a few times per hour, yet every
+ * data center rebuilds them on each cache expiry. Persist the built list and
+ * reuse it until mutateRuns() moves the revision on.
+ */
+async function readRunsSnapshot<T>(env: Bindings, key: string, load: () => Promise<T>): Promise<T> {
+  const { results = [] } = await env.DB.prepare(
+    "SELECT key, revision, data FROM read_snapshots WHERE key IN (?, ?)",
+  )
+    .bind(RUNS_REVISION_KEY, key)
+    .all<{ key: string; revision: number; data: string }>();
+  const revision = results.find((row) => row.key === RUNS_REVISION_KEY)?.revision ?? 0;
+  const snapshot = results.find((row) => row.key === key);
+  if (snapshot?.revision === revision) {
+    return JSON.parse(await gunzipBase64ChunksToString([snapshot.data])) as T;
+  }
+
+  // The revision was read first: a run changing meanwhile outdates this copy.
+  const value = await load();
+  try {
+    const { chunks } = await gzipStringToBase64Chunks(JSON.stringify(value));
+    await env.DB.prepare(
+      `INSERT INTO read_snapshots (key, revision, data) VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET revision = excluded.revision, data = excluded.data`,
+    )
+      .bind(key, revision, chunks.join(""))
+      .run();
+  } catch (error) {
+    console.warn("Could not persist read snapshot", error);
+  }
+  return value;
+}
+
+/** Outdates every readRunsSnapshot() copy; batch it with the change it announces. */
+function bumpRunsRevision(env: Bindings): D1PreparedStatement {
+  return env.DB.prepare(
+    `INSERT INTO read_snapshots (key, revision, data) VALUES (?, 1, '')
+     ON CONFLICT(key) DO UPDATE SET revision = revision + 1`,
+  ).bind(RUNS_REVISION_KEY);
+}
+
+/** Every write to fetch_runs goes through here, or persisted lists would go stale. */
+async function mutateRuns<T = unknown>(
+  env: Bindings,
+  statement: D1PreparedStatement,
+): Promise<D1Result<T>> {
+  const [result] = await env.DB.batch<T>([statement, bumpRunsRevision(env)]);
+  return result;
 }
 
 async function runLimitedModelMutation(
